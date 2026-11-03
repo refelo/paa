@@ -26,12 +26,13 @@ const gallery=document.getElementById('gallery'), status=document.getElementById
 const viewer=document.getElementById('viewer'),largeImage=document.getElementById('large-image'),viewCaption=document.getElementById('view-caption');
 let initialized=false,lastSize='',shownKey='',hostContext={},selected=null,returnFocus=null,returnScroll=0;
 const pending=new Map();let sequence=1;
+function imageSource(value){return typeof value==='string'&&(value.startsWith('data:image/jpeg;base64,')||value.startsWith('https://'));}
 function notify(method,params){window.parent.postMessage({jsonrpc:'2.0',method,params},'*');}
 function request(method,params){const id=sequence++;return new Promise((resolve,reject)=>{pending.set(id,{resolve,reject});window.parent.postMessage({jsonrpc:'2.0',id,method,params},'*');});}
 function resize(){if(hostContext.displayMode==='fullscreen')return;const size={width:document.documentElement.clientWidth,height:Math.ceil(document.body.scrollHeight)};const key=JSON.stringify(size);if(key!==lastSize){lastSize=key;if(typeof window.openai?.notifyIntrinsicHeight==='function')window.openai.notifyIntrinsicHeight(size.height);if(initialized)notify('ui/notifications/size-changed',size);}}
 function applyContext(context){const previousMode=hostContext.displayMode;hostContext={...hostContext,...context};if(context?.theme)document.documentElement.style.colorScheme=context.theme;for(const [key,value] of Object.entries(context?.styles?.variables||{})){if(key.startsWith('--')&&typeof value==='string')document.documentElement.style.setProperty(key,value);}if(previousMode==='fullscreen'&&context?.displayMode==='inline'&&selected)restoreGallery();}
 async function displayMode(mode){try{let result;if(initialized&&hostContext.availableDisplayModes?.includes(mode))result=await request('ui/request-display-mode',{mode});else if(typeof window.openai?.requestDisplayMode==='function')result=await window.openai.requestDisplayMode({mode});if(result?.mode)hostContext.displayMode=result.mode;}catch{}resize();}
-function openPicture(picture,button){selected=picture;returnFocus=button;returnScroll=window.scrollY;viewer.hidden=false;document.body.classList.add('viewer-open');largeImage.src=picture.large_image_url||picture.image_url;largeImage.alt='第 '+picture.number+' 张参考图';viewCaption.textContent='第 '+picture.number+' 张 · '+(picture.caption||'');displayMode('fullscreen');document.getElementById('back').focus();resize();}
+function openPicture(picture,button){selected=picture;returnFocus=button;returnScroll=window.scrollY;viewer.hidden=false;document.body.classList.add('viewer-open');largeImage.src=imageSource(picture.large_image_url)?picture.large_image_url:picture.image_url;largeImage.alt='第 '+picture.number+' 张参考图';const frame=picture.frame_index??picture.frames?.[0]?.frame_index;viewCaption.textContent='第 '+picture.number+' 张'+(frame!==undefined?' · 代表帧 '+frame:'')+' · '+(picture.caption||'');displayMode('fullscreen');document.getElementById('back').focus();resize();}
 function restoreGallery(){selected=null;viewer.hidden=true;document.body.classList.remove('viewer-open');lastSize='';resize();window.scrollTo(0,returnScroll);returnFocus?.focus({preventScroll:true});}
 function closePicture(){restoreGallery();displayMode('inline');}
 document.getElementById('back').onclick=closePicture;largeImage.onload=resize;window.addEventListener('keydown',event=>{if(event.key==='Escape'&&selected)closePicture();});
@@ -40,15 +41,23 @@ function render(output,metadata){
   const wrapped=metadata?.mcp_tool_result||metadata?.call_tool_result||metadata;
   const hidden=wrapped?._meta||wrapped?.meta||wrapped;
   const sources=new Map((hidden?.gallery||[]).map(x=>[x.image_id,x.data_uri]));
-  const key=JSON.stringify(output.pictures.map(p=>[p.image_id,p.caption,sources.has(p.image_id),p.image_url]));
+  const key=JSON.stringify(output.pictures.map(p=>[p.image_id,p.caption,sources.has(p.image_id),p.image_url,p.frames]));
   if(key===shownKey)return;shownKey=key;gallery.replaceChildren();
   output.pictures.forEach((picture,index)=>{
     const source=sources.get(picture.image_id)||picture.image_url;
-    if(typeof source!=='string'||(!source.startsWith('data:image/jpeg;base64,')&&!source.startsWith('https://')))return;
+    if(!imageSource(source))return;
     const figure=document.createElement('figure'),button=document.createElement('button'),img=document.createElement('img'),caption=document.createElement('figcaption'),number=document.createElement('span');
     picture={...picture,number:picture.number||index+1};button.type='button';button.className='image-button';button.setAttribute('aria-label','放大第 '+picture.number+' 张');button.onclick=()=>openPicture(picture,button);
     img.src=source;img.alt='参考图 '+picture.image_id;img.onload=resize;img.onerror=()=>{status.textContent='有图片未能加载，请按原编号重新取图';};
-    number.className='number';number.textContent='第 '+picture.number+' 张 · 点击放大';caption.append(number,document.createTextNode(picture.caption||''));button.append(img);figure.append(button,caption);gallery.append(figure);
+    number.className='number';number.textContent='第 '+picture.number+' 张 · 点击放大';caption.append(number,document.createTextNode(picture.caption||''));
+    if(picture.frames?.length>1){
+      const controls=document.createElement('div');controls.setAttribute('aria-label','选择代表帧');
+      picture.frames.forEach(frame=>{if(!imageSource(frame.image_url))return;
+        const choice=document.createElement('button');choice.type='button';choice.textContent='帧 '+frame.frame_index;
+        choice.onclick=()=>{img.src=frame.image_url;picture={...picture,image_url:frame.image_url,large_image_url:frame.large_image_url||frame.image_url,frame_index:frame.frame_index};number.textContent='第 '+picture.number+' 张 · 代表帧 '+frame.frame_index+' · 点击放大';resize();};
+        controls.append(choice);});caption.append(controls);
+    }
+    button.append(img);figure.append(button,caption);gallery.append(figure);
   });
   status.textContent=gallery.children.length+' 张';resize();
 }

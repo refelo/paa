@@ -271,9 +271,9 @@ def diagnostics(workspace, *, cloud=False):
             result['cloud'] = CloudManager(PROJECT).status(live=True)
         except (OSError, ValueError, RuntimeError) as error:
             result['cloud'] = {**result['cloud'], 'evidence': 'live_check_failed', 'error': str(error)}
-    active = LOCAL / 'app/active.json'
     try:
-        result['installed'] = read(active) if active.exists() else None
+        from .runtime_check import installation_state
+        result['installed'] = installation_state(PROJECT)
     except (OSError, ValueError) as error:
         result['installed'] = {'error': str(error)}
     return result

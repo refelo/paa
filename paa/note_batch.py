@@ -188,7 +188,9 @@ class NoteBatch:
                         state['issues'][item_id] = {'state': 'write_uncertain',
                                                     'detail': '写回进行中或结果尚未确认'}
                         save(self.path, state)
-                save(single_path, {'asset_id': row['asset_id'], 'body': bodies[row['asset_id']]})
+                from .notes import annotation_digest
+                save(single_path, {'asset_id': row['asset_id'], 'body': bodies[row['asset_id']],
+                                   'base_annotation_sha256': annotation_digest(row['context'].get('annotation') or '')})
                 try:
                     result = apply_draft(self.workspace, single_path, apply=apply, api=api)
                 except (OSError, ValueError) as error:

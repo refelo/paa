@@ -105,23 +105,28 @@ class CooperationTests(unittest.TestCase):
             calls.append((endpoint, data))
             if endpoint == 'library/info':
                 return {'library': {'path': str(self.root)}}
+            if endpoint == 'item/info':
+                return self.data
             self.assertEqual(set(data), {'id', 'annotation'})
             self.data['annotation'] = data['annotation']
             self.write()
         preview = apply_draft(workspace, draft)
         self.assertFalse(preview['applied'])
         self.assertTrue(preview['annotation'].startswith(self.data['annotation']))
+        save(draft, preview['bound_draft'])
         result = apply_draft(workspace, draft, apply=True, api=api)
         self.assertTrue(result['applied'])
         self.assertEqual(self.data['tags'], ['光影'])
         apply_draft(workspace, draft, apply=True, api=api)
         self.assertEqual(self.data['annotation'].count(MARKER), 1)
-        self.assertEqual(sum(endpoint == 'item/update' for endpoint, _ in calls), 2)
+        self.assertEqual(sum(endpoint == 'item/update' for endpoint, _ in calls), 1)
 
     def test_wrong_live_library_is_never_written(self):
         row = self.engine.search('蓝色')['results'][0]
         draft = self.state / 'draft.json'
         save(draft, {'asset_id': row['asset_id'], 'body': '临时分析'})
+        workspace = SimpleNamespace(images=self.engine, settings=self.settings)
+        save(draft, apply_draft(workspace, draft)['bound_draft'])
         api = unittest.mock.Mock(return_value={'library': {'path': str(self.state)}})
         with self.assertRaisesRegex(ValueError, '当前库'):
             apply_draft(SimpleNamespace(images=self.engine, settings=self.settings), draft, apply=True, api=api)

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import uuid
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -57,20 +58,47 @@ def read_settings(path: Path | None = None) -> dict:
 def item_context(root: Path, item_id: str) -> dict:
     """Return the current fields together, without classifying authorship."""
     _, metadata = item_source(root, item_id)
-    fields = ("tags", "comments", "annotation", "star", "folders")
+    return metadata_context(metadata, folder_names(root))
+
+
+def folder_names(root):
+    names = {}
+    path = root / 'metadata.json'
+    if not path.exists():
+        return names
+    try:
+        data = json.loads(contained(path, root).read_text(encoding='utf-8'))
+        pending = [(row, ()) for row in data.get('folders', [])]
+        while pending:
+            row, ancestors = pending.pop()
+            parts = ancestors + ((row['name'],) if isinstance(row.get('name'), str) else ())
+            if isinstance(row.get('id'), str):
+                names[row['id']] = ' / '.join(parts)
+            pending.extend((child, parts) for child in row.get('children') or [])
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+    return names
+
+
+def metadata_context(metadata, names=None):
+    fields = ("tags", "comments", "annotation", "star", "folders", "name", "url")
     values = {field: metadata.get(field) for field in fields}
     return {
         **values,
+        'folder_names': [(names or {})[item] for item in values['folders'] or [] if item in (names or {})],
         "missing_fields": [field for field in fields if field not in metadata],
     }
 
 
-def item_source(root: Path, item_id: str) -> tuple[Path, dict]:
+def item_source(root: Path, item_id: str, *, metadata=None) -> tuple[Path, dict]:
     if not item_id or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in item_id):
         raise SourceError("无效的 Eagle 素材编号。")
     folder = contained(root / "images" / f"{item_id}.info", root)
-    metadata_path = contained(folder / "metadata.json", root)
-    data = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if metadata is None:
+        metadata_path = contained(folder / "metadata.json", root)
+        data = json.loads(metadata_path.read_text(encoding="utf-8"))
+    else:
+        data = metadata
     if data.get("id") != item_id or data.get("isDeleted"):
         raise SourceError("素材已删除或编号不匹配，请更新索引。")
     ext, name = str(data.get("ext", "")).lower(), str(data.get("name", ""))
@@ -84,8 +112,9 @@ def item_source(root: Path, item_id: str) -> tuple[Path, dict]:
     return original, data
 
 
-def catalog(root: Path) -> tuple[list[str], dict[str, int]]:
-    ids, skipped = [], {"unsupported": 0, "deleted_or_invalid": 0}
+def catalog(root: Path, *, strict=False, contexts=None) -> tuple[list[str], dict[str, int]]:
+    ids, skipped = [], {"unsupported": 0, "deleted_or_invalid": 0, "deleted": 0, "unreadable": 0}
+    names = folder_names(root) if contexts is not None else {}
     for directory in (root / "images").iterdir():
         if not directory.name.endswith(".info"):
             continue
@@ -93,12 +122,23 @@ def catalog(root: Path) -> tuple[list[str], dict[str, int]]:
         try:
             p = contained(directory / "metadata.json", root)
             data = json.loads(p.read_text(encoding="utf-8"))
+            if data.get('id') != item_id:
+                raise SourceError('素材身份不符。')
+            if data.get('isDeleted'):
+                skipped['deleted'] += 1
+                skipped['deleted_or_invalid'] += 1
+                continue
             if str(data.get("ext", "")).lower() not in EXTENSIONS:
                 skipped["unsupported"] += 1
                 continue
-            item_source(root, item_id)
+            item_source(root, item_id, metadata=data)
             ids.append(item_id)
-        except (OSError, ValueError, TypeError):
+            if contexts is not None:
+                contexts[item_id] = metadata_context(data, names)
+        except (OSError, ValueError, TypeError) as error:
+            if strict:
+                raise SourceError(f'无法确认素材 {item_id}：读取失败，保留旧索引。') from error
+            skipped['unreadable'] += 1
             skipped["deleted_or_invalid"] += 1
     # Sampling by hash avoids taking only the earliest imports or one filename prefix.
     ids.sort(key=lambda value: hashlib.sha256(value.encode()).hexdigest())
@@ -124,6 +164,8 @@ def load_image(root: Path, item_id: str) -> tuple[dict, Image.Image]:
     with Image.open(io.BytesIO(payload)) as raw:
         frame_count = getattr(raw, "n_frames", 1)
         image = ImageOps.exif_transpose(raw).convert("RGB")
+    # The animation and all preview sizes must use the bytes verified above.
+    image.info['_paa_source_bytes'] = payload
     return {
         "asset_id": asset_id(root, item_id, digest),
         "item_id": item_id,
@@ -154,29 +196,35 @@ def frame_previews(root: Path, record: dict, image: Image.Image, local: Path) ->
     # Filenames must be valid on Windows; the public ID contains colons.
     key = hashlib.sha256(record['asset_id'].encode()).hexdigest()[:24]
     if count == 1:
-        return [{'frame_index': 0, 'preview_path': write_preview(image, key, local).as_posix()}]
-    original, _ = item_source(root, record['item_id'])
+        return [{'frame_index': 0, 'preview_path': write_preview(image, key, local).as_posix(),
+                 'large_preview_path': write_preview(image, key + '-1600', local, size=1600).as_posix()}]
     previews = []
-    with Image.open(original) as animation:
+    with Image.open(io.BytesIO(image.info['_paa_source_bytes'])) as animation:
         for index in indices:
             animation.seek(index)
             frame = animation.convert('RGB')
             try:
                 path = write_preview(frame, f'{key}-{index}', local)
                 previews.append({'frame_index': index, 'preview_path': path.as_posix()})
+                previews[-1]['large_preview_path'] = write_preview(frame, f'{key}-{index}-1600', local, size=1600).as_posix()
             finally:
                 frame.close()
     return previews
 
 
-def write_preview(image: Image.Image, asset_id: str, local: Path = LOCAL) -> Path:
+def write_preview(image: Image.Image, asset_id: str, local: Path = LOCAL, *, size=768) -> Path:
     target = local / "previews" / f"{asset_id}.jpg"
     target.parent.mkdir(parents=True, exist_ok=True)
     preview = image.copy()
-    preview.thumbnail((768, 768), Image.Resampling.LANCZOS)
+    preview.thumbnail((size, size), Image.Resampling.LANCZOS)
     # Re-encoding omits the original EXIF and other private metadata.
     buffer = io.BytesIO()
     preview.save(buffer, format="JPEG", quality=87)
     preview.close()
-    target.write_bytes(buffer.getvalue())
+    temporary = target.with_name(target.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        temporary.write_bytes(buffer.getvalue())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
     return target.resolve()

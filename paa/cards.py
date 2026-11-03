@@ -33,6 +33,7 @@ FIELDS = set(TEXT_FIELDS) | {
     "revision",
 }
 V2_FIELDS = (FIELDS - {"source_refs"}) | {"schema_version", "video_ids"}
+V3_FIELDS = FIELDS | {'schema_version', 'video_ids'}
 REF_FIELDS = {
     "source_id",
     "line_start",
@@ -95,10 +96,11 @@ def save(path, value):
 def validate(card):
     if not isinstance(card, dict):
         raise CardError("Card must be an object")
-    v2 = card.get("schema_version") == 2
+    v2 = card.get("schema_version") in (2, 3)
+    v3 = card.get('schema_version') == 3
     if "schema_version" in card and (type(card["schema_version"]) is not int or not v2):
         raise CardError("Unsupported card schema")
-    fields = V2_FIELDS if v2 else FIELDS
+    fields = V3_FIELDS if v3 else V2_FIELDS if v2 else FIELDS
     if set(card) - fields:
         raise CardError(
             "Unexpected card fields; raw transcripts/evidence do not belong in cards"
@@ -138,11 +140,11 @@ def validate(card):
         raise CardError("Preference requires evidence scope")
     if v2:
         ids = card["video_ids"]
-        if (not isinstance(ids, list) or not ids
+        if (not isinstance(ids, list) or (not ids and not v3)
                 or any(not isinstance(i, str) or not re.fullmatch(r"v_[a-f0-9]{16}", i) for i in ids)
                 or len(set(ids)) != len(ids)):
             raise CardError("Unique internal video IDs required")
-    elif not isinstance(card["source_refs"], list) or not card["source_refs"]:
+    if (not v2 or v3) and (not isinstance(card["source_refs"], list) or not card["source_refs"]):
         raise CardError("Source references required")
     for ref in card.get("source_refs", []):
         if not isinstance(ref, dict) or set(ref) != REF_FIELDS:
@@ -169,7 +171,7 @@ def retrieval_text(card):
 
 def public_card(card):
     """Keep deduplication IDs out of every retrieval response and embedding."""
-    if card.get("schema_version") != 2:
+    if card.get("schema_version") not in (2, 3):
         return card
     result = {k: v for k, v in card.items() if k not in ("video_ids", "schema_version")}
     result["mention_count"] = len(card["video_ids"])
@@ -193,7 +195,11 @@ def terms(text):
 
 def keyword_scores(query, texts):
     """Shared lexical ranking for cards and current image metadata."""
+    single = {t for t in terms(query) if len(t) == 1 and '\u4e00' <= t <= '\u9fff'}
     documents = {i: Counter(terms(text)) for i, text in texts.items()}
+    for i, text in texts.items():
+        for char in single:
+            documents[i][char] = text.count(char)
     df = Counter(t for doc in documents.values() for t in doc)
     n = len(documents)
     avg = sum(sum(d.values()) for d in documents.values()) / max(n, 1)

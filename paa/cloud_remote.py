@@ -22,9 +22,12 @@ from .workspace import Workspace
 def status():
     active = subprocess.run(['systemctl', 'is-active', 'paa.service'], capture_output=True, text=True)
     workspace = Workspace()
+    from .policy import online_options
     result = {'evidence': 'live_ssh', 'runtime_version': __version__, 'service': active.stdout.strip(),
               'workspace': str(LOCAL.parent), 'status': workspace.status(),
-              'cards_snapshot': workspace.cards().snapshot()[2]}
+              'cards_snapshot': workspace.cards().snapshot()[2],
+              'refresh_online_allowed': workspace.settings.get('maintenance_vectors') is True and
+                  online_options(workspace.settings, workspace.settings.get('query_online_default', False))['allow_online']}
     for name in ('last-sync.json', 'cloud-refresh.json', 'cloud-deployed.json', 'maintenance-sync.json'):
         path = LOCAL / name
         if path.exists():
@@ -76,22 +79,25 @@ async def _tool_check():
         workspace = Workspace(read_settings())
         from .library import catalog
         ids, _ = catalog(workspace.settings['library'])
-        image = workspace.images.get(ids[0])
+        image = workspace.images.get(ids[0]) if ids and workspace.settings.get('allow_preview_to_agent') is True else None
         async def call(name, args):
             result = await client.call_tool(name, args)
             if result.is_error:
                 raise ValueError(f'云端工具失败：{name}')
             return result
         await call('library_status', {})
-        await call('get_image', {'asset_id': image['asset_id']})
-        await call('search_images', {'query': '光', 'route': 'metadata', 'limit': 2, 'allow_online': False})
+        if image:
+            await call('get_image', {'asset_id': image['asset_id']})
+            await call('search_images', {'query': '光', 'route': 'metadata', 'limit': 2, 'allow_online': False})
         await call('get_user_reference', {})
         cards, _, _ = workspace.cards().snapshot()
         card = next(c for c in cards.values() if c['status'] == 'active')
         await call('get_card', {'card_id': card['id']})
         await call('search_cards', {'query': card['title'], 'limit': 2, 'allow_online': False})
-        await call('show_images', {'pictures': [{'image_id': image['asset_id'], 'caption': 'PAA deployment verification'}]})
-        return {'tools': sorted(tools), 'actual_image': image['eagle_id'],
+        if image:
+            await call('show_images', {'pictures': [{'image_id': image['asset_id'], 'caption': 'PAA deployment verification'}]})
+        return {'tools': sorted(tools), 'actual_image': image['eagle_id'] if image else None,
+                'image_check': 'completed' if image else 'not_authorized_or_no_image',
                 'card_id': card['id'], 'transport': 'in_process_production_code_and_data',
                 'browser_oauth_verified': False}
 

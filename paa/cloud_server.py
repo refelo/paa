@@ -10,13 +10,13 @@ import os
 from pathlib import Path
 import re
 import time
+from urllib.parse import urlsplit
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import OAuthProxy
 from fastmcp.server.auth.providers.github import GitHubTokenVerifier
 from fastmcp.tools.tool import ToolResult
 from mcp.types import ImageContent, TextContent, ToolAnnotations
-from PIL import Image, ImageOps
 from pydantic import BaseModel
 from starlette.responses import FileResponse, JSONResponse
 
@@ -33,18 +33,29 @@ class ImageChoice(BaseModel):
 
 
 def large_preview(picture, root):
-    """Generate a clearer viewing copy only for pictures chosen for display."""
-    key = hashlib.sha256((picture['asset_id'] + ':view1600').encode()).hexdigest()[:24]
-    target = Path(root) / f'{key}.jpg'
-    if not target.exists():
-        with Image.open(picture['source_path']) as raw:
-            image = ImageOps.exif_transpose(raw).convert('RGB')
-        try:
-            image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-            image.save(target, format='JPEG', quality=90)
-        finally:
-            image.close()
+    """Use the large copy produced from exactly the bytes that passed ID checks."""
+    target = Path(picture['large_preview_path']).resolve(strict=True)
+    if target.parent != Path(root).resolve():
+        raise ValueError('Large preview escaped the owned preview directory.')
     return target
+
+
+def allowed_hosts(base_url):
+    url = urlsplit(base_url)
+    if (url.scheme != 'https' or not url.hostname or url.username or url.password
+            or url.path not in ('', '/') or url.query or url.fragment
+            or not re.fullmatch(r'[a-zA-Z0-9.-]+', url.hostname)):
+        raise ValueError('base_url must be an explicit HTTPS origin without credentials or wildcards.')
+    port = url.port  # Also rejects invalid ports.
+    authority = url.hostname.lower() + (f':{port}' if port is not None else '')
+    return [authority, '127.0.0.1:8766']
+
+
+def visible_frames(picture, preview_url):
+    frames = picture.get('frame_previews') or [{'frame_index': 0, 'preview_path': picture['preview_path']}]
+    return [{'frame_index': frame['frame_index'], 'image_url': preview_url(frame['preview_path']),
+             'large_image_url': preview_url(frame.get('large_preview_path', frame['preview_path']))}
+            for frame in frames]
 
 
 class PreviewLinks:
@@ -70,7 +81,7 @@ class PreviewLinks:
             expires = int(request.query_params.get('expires', '0'))
         except ValueError:
             expires = 0
-        valid = (re.fullmatch(r'[a-f0-9]{24}(?:-\d+)?\.jpg', name)
+        valid = (re.fullmatch(r'[a-f0-9]{24}(?:-\d+){0,2}\.jpg', name)
                  and expires > time.time()
                  and hmac.compare_digest(self.signature(name, expires), request.query_params.get('sig', '')))
         if not valid:
@@ -98,23 +109,25 @@ def image_result(result, pictures, *, preview_url):
     visible, content = [], []
     for picture in pictures:
         row = {key: value for key, value in picture.items()
-               if key not in ('preview_path', 'source_path', 'frame_previews')}
+               if key not in ('preview_path', 'large_preview_path', 'source_path', 'frame_previews')}
         row['image_id'] = picture['asset_id']
         row['image_url'] = preview_url(picture['preview_path'])
+        row['frames'] = visible_frames(picture, preview_url)
         visible.append(row)
         frames = picture.get('frame_previews') or [{'preview_path': picture['preview_path']}]
         for frame in frames:
             encoded = base64.b64encode(Path(frame['preview_path']).read_bytes()).decode('ascii')
-            content.append(TextContent(type='text', text=f"图片 {picture['number']} · {picture['asset_id']}"))
+            content.append(TextContent(type='text', text=f"图片 {picture['number']} · {picture['asset_id']} · 代表帧 {frame.get('frame_index', 0)}"))
             content.append(ImageContent(type='image', mimeType='image/jpeg', data=encoded))
     summary = {key: value for key, value in result.items()
-               if key not in ('results', 'preview_path', 'source_path', 'frame_previews', 'context')}
+               if key not in ('results', 'preview_path', 'large_preview_path', 'source_path', 'frame_previews', 'context')}
     summary['pictures'] = visible
     content.insert(0, TextContent(type='text', text=json.dumps(summary, ensure_ascii=False)))
     return ToolResult(content=content, structured_content=summary)
 
 
 def create_cloud_server(settings_path, config, *, client_secret, signing_key):
+    allowed_hosts(config['base_url'])
     auth = OAuthProxy(
         upstream_authorization_endpoint='https://github.com/login/oauth/authorize',
         upstream_token_endpoint='https://github.com/login/oauth/access_token',
@@ -159,6 +172,7 @@ search_images和get_image只供你看实际候选及完整context，不自动展
             rows.append({'number': number, 'image_id': picture['asset_id'],
                          'caption': ' '.join(choice.caption.split()),
                          'image_url': previews.url(picture['preview_path']),
+                         'frames': visible_frames(picture, previews.url),
                          'large_image_url': previews.url(large_preview(picture, previews.root))})
         output = {'pictures': rows, 'notice': '图下已包含每张图的分析与用法。最终正文不要再逐图复述，可直接结束或仅补充跨图共通原则、知识卡和整体建议。继续追问使用本次展示编号和image_id。'}
         return ToolResult(content=[TextContent(type='text', text=json.dumps(output, ensure_ascii=False))],
@@ -188,7 +202,9 @@ def main():
         os.environ.setdefault('PAA_RELEASE', json.loads(manifest.read_text(encoding='utf-8'))['release'])
     config = json.loads((LOCAL / 'cloud.json').read_text(encoding='utf-8'))
     credentials = Path(os.environ['CREDENTIALS_DIRECTORY'])
-    os.environ['VOYAGE_API_KEY'] = (credentials / 'voyage').read_text().strip()
+    settings = read_settings(LOCAL / 'workspace.json')
+    if settings.get('allow_paid_api') is True and (credentials / 'voyage').is_file():
+        os.environ['VOYAGE_API_KEY'] = (credentials / 'voyage').read_text().strip()
     server = create_cloud_server(
         LOCAL / 'workspace.json', config,
         client_secret=(credentials / 'github').read_text().strip(),
@@ -196,7 +212,8 @@ def main():
     )
     server.run(transport='http', host='127.0.0.1', port=8766,
                stateless_http=True, log_level='WARNING', show_banner=False,
-               allowed_hosts=['paa.lzxaiplay.top', '127.0.0.1:8766'])
+               host_origin_protection=True,
+               allowed_hosts=allowed_hosts(config['base_url']))
 
 
 if __name__ == '__main__':

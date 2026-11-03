@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
+from . import lexical
 from .library import (
     LOCAL, MODEL_ID, SourceError, catalog, load_image, source_key, verify_record, item_context, frame_previews,
     asset_id as current_asset_id,
@@ -28,39 +29,41 @@ class Search:
         self.settings, self.local, self.encoder = settings, Path(local or settings.get('index_dir', LOCAL)), encoder
 
     def snapshot(self) -> tuple[dict, list[dict], np.ndarray]:
+        try:
+            return self._snapshot()
+        except (sqlite3.Error, OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+            raise IndexUnavailable('向量索引不可读或结构损坏；请在维护时恢复索引。') from error
+
+    def _snapshot(self) -> tuple[dict, list[dict], np.ndarray]:
         database = self.local / "index.sqlite3"
         if not database.is_file():
             raise IndexUnavailable("当前图库尚无向量索引；仍可取图、文字检索和写备注。")
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
             summary = {k: json.loads(v) for k, v in connection.execute("SELECT key, value FROM meta")}
             if summary.get("source_key") != source_key(self.settings["library"]):
-                raise IndexUnavailable("索引属于其他素材源，不能返回。")
+                raise SourceError("索引属于其他素材源，不能返回。")
             expected_model = self.settings.get('embedding_model', MODEL_ID)
             if summary.get("schema") != 2 or summary.get("model") != expected_model:
                 raise IndexUnavailable("索引版本或图文模型已变化。")
             rows = connection.execute("SELECT record, vector FROM images ORDER BY asset_id").fetchall()
-        records = [json.loads(row[0]) for row in rows]
-        vectors = np.stack([np.frombuffer(row[1], dtype=np.float32) for row in rows]) if rows else np.empty((0, summary['dimension']), dtype=np.float32)
-        from .cards import normalize
-        vectors = normalize(vectors, len(records))
-        if summary.get('dimension', vectors.shape[1]) != vectors.shape[1]:
-            raise SourceError('索引向量维度错误。')
+        try:
+            records = [json.loads(row[0]) for row in rows]
+            if any(not isinstance(r, dict) or not {'asset_id', 'item_id', 'sha256', 'relative_path'}.issubset(r) for r in records):
+                raise ValueError('Invalid image record')
+            vectors = np.stack([np.frombuffer(row[1], dtype=np.float32) for row in rows]) if rows else np.empty((0, summary['dimension']), dtype=np.float32)
+            from .cards import normalize
+            if rows:
+                vectors = normalize(vectors, len(records))
+            if type(summary.get('dimension')) is not int or summary['dimension'] < 1 or summary['dimension'] != vectors.shape[1]:
+                raise ValueError('Invalid vector dimension')
+            if summary.get('indexed') != len(records):
+                raise ValueError('Invalid index coverage')
+        except (ValueError, TypeError, KeyError) as error:
+            raise IndexUnavailable('向量索引内容或维度损坏；请在维护时恢复索引。') from error
         return summary, records, vectors
 
     def vector_summary(self) -> dict:
-        database = self.local / 'index.sqlite3'
-        if not database.is_file():
-            raise IndexUnavailable('当前图库尚无向量索引。')
-        try:
-            with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
-                summary = {k: json.loads(v) for k, v in connection.execute('SELECT key, value FROM meta')}
-        except (sqlite3.Error, ValueError) as error:
-            raise IndexUnavailable('向量索引不可读。') from error
-        if summary.get('source_key') != source_key(self.settings['library']):
-            raise IndexUnavailable('向量索引属于其他素材源。')
-        if summary.get('schema') != 2 or summary.get('model') != self.settings.get('embedding_model', MODEL_ID):
-            raise IndexUnavailable('向量索引版本或模型不匹配。')
-        return summary
+        return self.snapshot()[0]
 
     def status(self) -> dict:
         if self.settings.get('library') is None:
@@ -95,6 +98,7 @@ class Search:
             "number": rank, "asset_id": current_asset_id(self.settings['library'], record['item_id'], record['sha256']),
             "eagle_id": record["item_id"], "content_sha256": record['sha256'],
             "preview_path": previews[0]['preview_path'],
+            "large_preview_path": previews[0]['large_preview_path'],
             "frame_count": record.get('frame_count', 1), "frame_previews": previews,
             "source_path": (self.settings["library"] / record["relative_path"]).as_posix(),
             "width": record["width"], "height": record["height"],
@@ -103,6 +107,12 @@ class Search:
         }
 
     def get(self, asset_id: str) -> dict:
+        self.require_sharing()
+        record, image = self.locate(asset_id)
+        return self.result(record, 1, image=image)
+
+    def locate(self, asset_id: str):
+        """Return a verified byte snapshot, without relying on an index."""
         self.require_sharing()
         root = self.settings['library']
         if asset_id.startswith('eagle:'):
@@ -113,34 +123,30 @@ class Search:
             if record['asset_id'] != asset_id:
                 image.close()
                 raise SourceError('图片已替换，旧图片编号不可使用。')
-            return self.result(record, 1, image=image)
+            return record, image
         # An explicit Eagle ID locates the current item without a vector index.
         if asset_id and all(c.isascii() and (c.isalnum() or c in '_-') for c in asset_id):
             if (root / 'images' / (asset_id + '.info')).is_dir():
                 record, image = load_image(root, asset_id)
-                return self.result(record, 1, image=image)
+                return record, image
         _, records, _ = self.snapshot()
         record = next((r for r in records if r["asset_id"] == asset_id), None)
         if record is None:
             raise SourceError("当前索引中不存在这个图片编号，不能猜测或替换它。")
-        return self.result(record, 1)
+        return record, verify_record(root, record)
 
-    def _metadata_search(self, query, limit, exclude_ids, tags):
-        from .cards import keyword_scores
-        ids, _ = catalog(self.settings['library'])
+    def _metadata_search(self, query, limit, exclude_ids, tags, indexed=None):
         contexts = {}
-        for item_id in ids:
-            try:
-                context = item_context(self.settings['library'], item_id)
-            except (OSError, ValueError):
-                continue
-            if not tags or set(tags).issubset(set(context.get('tags') or [])):
-                contexts[item_id] = context
-        texts = {item_id: '\n'.join([*(c.get('tags') or []), c.get('annotation') or '',
+        ids, _ = catalog(self.settings['library'], contexts=contexts)
+        if tags:
+            contexts = {item: context for item, context in contexts.items()
+                        if set(tags).issubset(set(context.get('tags') or []))}
+        texts = {item_id: '\n'.join([c.get('name') or '', c.get('url') or '', *(c.get('folder_names') or []),
+                    *(c.get('tags') or []), c.get('annotation') or '',
                     *[str(v.get('annotation', '')) for v in (c.get('comments') or []) if isinstance(v, dict)]])
                  for item_id, c in contexts.items()}
-        scores = keyword_scores(query, texts) if query.strip() else {item_id: 1 for item_id in contexts}
-        order = sorted(scores, key=lambda item_id: (-scores[item_id], item_id))
+        terms, matches = lexical.rank(query, texts)
+        order = sorted(matches, key=lambda item: (-matches[item]['coverage'], -matches[item]['score'], item))
         excluded = set(exclude_ids or [])
         seen = {value.rsplit(':', 1)[-1] for value in excluded if value.startswith('eagle:')}
         rows, stale = [], 0
@@ -155,21 +161,47 @@ class Search:
             if row['asset_id'] in excluded or row['content_sha256'][:16] in seen:
                 continue
             row.update(number=len(rows)+1, matched_by=['metadata'], selected_by='metadata',
-                       route_ranks={'metadata': rank}, metadata_score=round(scores[item_id], 4))
+                       route_ranks={'metadata': rank}, metadata_score=round(matches[item_id]['score'], 4),
+                       metadata_match={'missing': matches[item_id]['missing']})
             rows.append(row)
             seen.add(row['content_sha256'][:16])
             if len(rows) == limit:
                 break
-        try:
-            indexed = self.vector_summary()['indexed']
-        except IndexUnavailable:
-            indexed = 0
+        if indexed is None:
+            try:
+                indexed = self.vector_summary()['indexed']
+            except IndexUnavailable:
+                indexed = 0
         return {'query': query, 'reference_id': None, 'route': 'metadata', 'effective_route': 'metadata',
                 'results': rows, 'indexed': indexed, 'eligible': len(ids), 'skipped_stale': stale,
-                'embedding': None, 'warnings': [], 'notice': '文字仅用于召回；必须实际看图并读同图全部信息。'}
+                'embedding': None, 'warnings': [], 'concepts': terms,
+                'notice': '文字仅用于召回；必须实际看图并读同图全部信息。'}
 
     def search(self, query='', reference_id=None, reference_path=None, limit=20,
                exclude_ids=None, route='hybrid', tags=None, allow_online=False):
+        self.require_sharing()
+        original = query
+        query, exclusions = lexical.split_query(query)
+        excluded = list(exclude_ids or [])
+        if exclusions:
+            contexts = {}
+            catalog(self.settings['library'], contexts=contexts)
+            patterns = [lexical.pattern(term) for term in exclusions]
+            for item, context in contexts.items():
+                text = lexical.fold('\n'.join([context.get('name') or '', context.get('url') or '',
+                    *(context.get('folder_names') or []), *(context.get('tags') or []),
+                    context.get('annotation') or '', *[str(c.get('annotation', ''))
+                    for c in context.get('comments') or [] if isinstance(c, dict)]]))
+                if any(p.search(text) for p in patterns):
+                    excluded.append(item)
+        result = self._search(query, reference_id, reference_path, limit, excluded, route, tags, allow_online)
+        result['query'] = original
+        if exclusions:
+            result.update(excluded_terms=exclusions, excluded_count=len(set(excluded) - set(exclude_ids or [])))
+        return result
+
+    def _search(self, query='', reference_id=None, reference_path=None, limit=20,
+                exclude_ids=None, route='hybrid', tags=None, allow_online=False):
         if allow_online is None:
             allow_online = self.settings.get('query_online_default', False)
         self.require_sharing()
@@ -185,8 +217,6 @@ class Search:
             raise ValueError('metadata路线只检索文字。')
         if not query.strip() and not (reference_id or reference_path or (route == 'metadata' and tags)):
             raise ValueError('请提供文字、参考图或明确标签。')
-        if allow_online and self.settings.get('allow_paid_api') is False:
-            raise SourceError('当前任务不允许新增付费Provider调用。')
         if route == 'metadata':
             return self._metadata_search(query, limit, exclude_ids, tags)
         if route == 'vector':
@@ -196,14 +226,13 @@ class Search:
         from .cards import CardError
         try:
             # Detect absent/wrong-source vectors before constructing a provider.
-            self.vector_summary()
             vector = self._indexed_search(query, reference_id, reference_path, limit, exclude_ids, 'vector', tags, allow_online)
             warnings = []
         except (IndexUnavailable, CardError) as error:
             vector = {'results': [], 'indexed': 0, 'embedding': None, 'skipped_stale': 0}
             warnings = ['向量路线不可用，仅返回文字命中：' + str(error)]
         excluded = list(exclude_ids or []) + ([reference_id] if reference_id else [])
-        metadata = self._metadata_search(query, limit, excluded, tags) if query.strip() else {'results': []}
+        metadata = self._metadata_search(query, limit, excluded, tags, indexed=vector['indexed']) if query.strip() else {'results': []}
         from itertools import zip_longest
         selected, seen = [], {}
         for pair in zip_longest(vector['results'], metadata['results']):
@@ -215,6 +244,8 @@ class Search:
                     previous = seen[key]
                     previous['matched_by'] = sorted(set(previous['matched_by'] + row['matched_by']))
                     previous['route_ranks'].update(row['route_ranks'])
+                    if 'metadata_match' in row:
+                        previous['metadata_match'] = row['metadata_match']
                     continue
                 copy = {**row, 'selected_by': source, 'number': len(selected)+1}
                 seen[key] = copy
@@ -224,7 +255,7 @@ class Search:
                 'results': selected[:limit], 'indexed': vector['indexed'],
                 'eligible': metadata.get('eligible', vector.get('eligible', 0)),
                 'skipped_stale': vector['skipped_stale'] + metadata.get('skipped_stale', 0),
-                'embedding': vector.get('embedding'), 'warnings': warnings,
+                'embedding': vector.get('embedding'), 'warnings': warnings, 'concepts': metadata.get('concepts', []),
                 'notice': '召回后必须实际看图并读取全部人工信息；星级和标签只按当前用户的说明理解。'}
 
     def _indexed_search(self, query: str = "", reference_id: str | None = None,
@@ -255,11 +286,12 @@ class Search:
         use_vector = route != 'metadata'
         encoder = self.encoder
         if use_vector and encoder is None:
-            encoder = VoyageEncoder(self.local / 'voyage', allow_online=allow_online,
-                                    budget_usd=self.settings.get('budget_usd', 0.1))
+            from .policy import online_options
+            encoder = VoyageEncoder(self.local / 'voyage', **online_options(self.settings, allow_online))
         vector = None
         warnings = []
         picture = None
+        reference_sha = None
         excluded = set(exclude_ids or [])
         excluded.update(r['asset_id'] for r in records if r['item_id'] in excluded or
                         current_asset_id(self.settings['library'], r['item_id'], r['sha256']) in excluded)
@@ -267,15 +299,29 @@ class Search:
             position = next((i for i, r in enumerate(records) if reference_id in
                              (r['asset_id'], r['item_id'], current_asset_id(self.settings['library'], r['item_id'], r['sha256']))), None)
             if position is None:
-                raise SourceError("参考图编号不属于当前索引。")
-            checked = verify_record(self.settings["library"], records[position])
-            if query.strip():
-                picture = checked
+                parts = reference_id.split(':')
+                if reference_id.startswith('eagle:'):
+                    if len(parts) != 4 or parts[1] != source_key(self.settings['library'])[:16]:
+                        raise SourceError('参考图片编号不属于当前图库。')
+                    item = parts[2]
+                else:
+                    item = reference_id
+                record, picture = load_image(self.settings['library'], item)
+                if reference_id not in (record['asset_id'], item):
+                    picture.close()
+                    raise SourceError('参考图片已替换，旧编号不可使用。')
+                reference_sha = record['sha256']
+                excluded.add(record['asset_id'])
             else:
-                checked.close()
-            vector = vectors[position]
+                checked = verify_record(self.settings["library"], records[position])
+                if query.strip():
+                    picture = checked
+                else:
+                    checked.close()
+                vector = vectors[position]
+                reference_sha = records[position]['sha256']
+                excluded.add(records[position]['asset_id'])
             excluded.add(reference_id)
-            excluded.add(records[position]['asset_id'])
         elif reference_path:
             # Only the explicit image file is read; never enumerate its directory.
             supplied = Path(reference_path)
@@ -336,6 +382,8 @@ class Search:
         order = list(selected_by)
         results, stale = [], len(stale_ids)
         seen_content = {r["sha256"] for r in records if r["asset_id"] in excluded}
+        if reference_sha:
+            seen_content.add(reference_sha)
         for position in order:
             record = records[int(position)]
             if record["asset_id"] in excluded or record["sha256"] in seen_content:

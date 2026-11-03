@@ -8,7 +8,7 @@ PAA project material, prepared with AI assistance, under CC BY 4.0:
 https://creativecommons.org/licenses/by/4.0/
 Attribute them to "PAA project contributors (refelo), 2026", link that license,
 and indicate changes. No third-party course, image, transcript, or author
-preference is included in the v0.0.1 public starter package.
+preference is included in the public starter package (v0.0.1 or v0.0.2).
 
 The local development checkout may retain unreviewed knowledge candidates.
 They are excluded from public export, and no license in this repository grants

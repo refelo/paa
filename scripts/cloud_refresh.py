@@ -16,8 +16,6 @@ def main():
     parser.add_argument('--sync-id')
     parser.add_argument('--fingerprint')
     args = parser.parse_args()
-    credentials = Path(os.environ['CREDENTIALS_DIRECTORY'])
-    os.environ['VOYAGE_API_KEY'] = (credentials / 'voyage').read_text().strip()
     settings = read_settings()
     from paa.cards import read
     from paa.locking import file_lock
@@ -30,15 +28,24 @@ def main():
 
 
 def refresh(settings, previous):
-    images = build_index(settings, allow_online=True)
     workspace = Workspace(settings)
+    from paa.policy import online_options
+    requested = settings.get('maintenance_vectors') is True
+    online = online_options(settings, settings.get('query_online_default', False))['allow_online']
+    if requested and online:
+        credentials = Path(os.environ['CREDENTIALS_DIRECTORY'])
+        os.environ['VOYAGE_API_KEY'] = (credentials / 'voyage').read_text().strip()
+    images = build_index(settings, allow_online=online) if requested else {'state': 'not_requested'}
     card_status = workspace.status()['card_vector_index']
-    cards = workspace.index_cards(allow_online=True) if card_status['state'] != 'ready' else card_status
+    cards = (workspace.index_cards(allow_online=online) if card_status['state'] != 'ready' else card_status) if requested else {'state': 'not_requested'}
     result = {'images': images, 'cards': cards, 'status': workspace.status(),
+              'vectors': 'completed' if requested else 'not_requested',
               'sync_id': previous.get('sync_id'), 'data_fingerprint': previous.get('data_fingerprint')}
     destination = Path(settings['index_dir']).parent / 'cloud-refresh.json'
-    destination.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
+    from paa.cards import save
+    save(destination, result)
     print(json.dumps(result, ensure_ascii=False), flush=True)
+    return result
 
 
 if __name__ == '__main__':

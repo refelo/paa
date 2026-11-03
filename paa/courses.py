@@ -150,7 +150,7 @@ class CourseStore:
                 from .source_registry import register
                 task = Distillation(Path(self.workspace.settings['card_store']))
                 registered = register(task, [srt], collection=item['collection'], owner=item.get('owner'), apply=True)
-                source_id = 'D' + digest_file(srt)[:24]
+                source_id = registered['source_ids'].get(str(srt.resolve()))
                 if source_id not in task.inventory()['sources']:
                     raise CardError('字幕登记没有产生可定位的来源。')
                 # Cache paths change with content; original-media identity must not.
@@ -170,6 +170,8 @@ class CourseStore:
             elif result.get('frames') and read(result['frames']).get('sheets'):
                 from .source_registry import register_visual
                 task = Distillation(Path(self.workspace.settings['card_store']))
+                if not (task.store.root / 'qa/distillation-v2.json').exists():
+                    task.initialize()
                 source_id = register_visual(task, srt, item['sha256'], collection=item['collection'], owner=item.get('owner'))
             with file_lock(self.path.with_suffix('.lock')):
                 state = self.state()

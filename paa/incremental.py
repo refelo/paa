@@ -1,6 +1,5 @@
 """Incremental image publication, preserving the existing index wire format."""
 import json
-import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -10,7 +9,7 @@ import uuid
 import numpy as np
 
 from .cards import fingerprint, normalize, read, save
-from .library import LOCAL, MODEL_ID, SourceError, catalog, item_source, load_image, source_key
+from .library import LOCAL, MODEL_ID, SourceError, catalog, load_image, source_key
 from .locking import file_lock
 
 RECIPE = 'exif-rgb-contain1568-jpeg90-v1'
@@ -18,8 +17,6 @@ RECIPE = 'exif-rgb-contain1568-jpeg90-v1'
 
 def build_index(settings, limit=None, local=None, encoder=None, allow_online=False, rebuild=False,
                 item_ids=None, expected_hashes=None):
-    if allow_online and settings.get('allow_paid_api') is False:
-        raise SourceError('当前任务不允许新增付费Provider调用。')
     if limit is not None and (isinstance(limit, bool) or limit < 1):
         raise ValueError('limit 必须为正数。')
     if rebuild and limit is not None:
@@ -38,7 +35,7 @@ def build_index(settings, limit=None, local=None, encoder=None, allow_online=Fal
         raise ValueError('图片批量大小只支持8或32。')
     local.mkdir(parents=True, exist_ok=True)
     with file_lock(local / '.index.lock'):
-        ids, skipped = catalog(root)
+        ids, skipped = catalog(root, strict=True)
         old = {}
         compatible_recipe = True
         dimension = 1024
@@ -58,8 +55,8 @@ def build_index(settings, limit=None, local=None, encoder=None, allow_online=Fal
                 raise SourceError('冻结范围中的图片已不可用；保留旧索引。')
         selected = set(chosen)
         output = {i: rv for i, rv in old.items() if i in ids and i not in selected}
-        encoder = encoder or VoyageEncoder(local / 'voyage', allow_online=allow_online,
-                                             budget_usd=settings.get('budget_usd', 0.1), role='document')
+        from .policy import online_options
+        encoder = encoder or VoyageEncoder(local / 'voyage', role='document', **online_options(settings, allow_online))
         pending, pictures, errors = [], [], []
         started = time.monotonic()
         encoded = reused = 0
@@ -91,15 +88,10 @@ def build_index(settings, limit=None, local=None, encoder=None, allow_online=Fal
             for item in chosen:
                 try:
                     previous = old.get(item)
-                    original, _ = item_source(root, item)
-                    digest = hashlib.sha256(original.read_bytes()).hexdigest()
-                    if expected_hashes is not None and expected_hashes.get(item) != digest:
+                    record, image = load_image(root, item)
+                    if expected_hashes is not None and expected_hashes.get(item) != record['sha256']:
+                        image.close()
                         raise SourceError('冻结后图片内容改变。')
-                    if compatible_recipe and previous and previous[0]['sha256'] == digest:
-                        record = {**previous[0], 'relative_path': original.relative_to(root).as_posix()}
-                        image = None
-                    else:
-                        record, image = load_image(root, item)
                 except (OSError, ValueError) as error:
                     errors.append({'item_id': item, 'reason': str(error)})
                     continue

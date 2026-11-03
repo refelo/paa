@@ -18,6 +18,7 @@ from .locking import file_lock
 SERVER = 'paa_public'
 SKILL = '.agents/skills/paa-public'
 RECEIPT = '.local/install/receipt.json'
+BOOTSTRAP = '.local/install/bootstrap.json'
 PENDING = '.local/install/pending.json'
 STORE = '.local/data/cards'
 
@@ -55,17 +56,22 @@ def atomic_bytes(path, payload):
 
 
 def mcp_config(original, value):
+    import tomlkit
     before = tomllib.loads(original)
-    text = re.sub(r'(?m)^\[mcp_servers\.paa_public(?:\.[^\]\n]+)?\][^\n]*\n(?:(?!^\[).*(?:\n|$))*', '', original).rstrip() + '\n'
+    if before.get('mcp_servers', {}).get(SERVER) == value:
+        return original
+    document = tomlkit.parse(original)
+    servers = document.get('mcp_servers')
+    if servers is not None:
+        servers.pop(SERVER, None)
     if value is not None:
-        text += '\n[mcp_servers.paa_public]\n'
-        for key, item in value.items():
-            if key != 'env':
-                text += key + ' = ' + json.dumps(item, ensure_ascii=False) + '\n'
-        text += '\n[mcp_servers.paa_public.env]\n'
-        for key, item in value.get('env', {}).items():
-            text += key + ' = ' + json.dumps(item, ensure_ascii=False) + '\n'
+        if servers is None:
+            document['mcp_servers'] = tomlkit.table()
+        document['mcp_servers'][SERVER] = value
+    text = tomlkit.dumps(document)
     after = tomllib.loads(text)
+    if value is None and SERVER in after.get('mcp_servers', {}):
+        raise ValueError('PAA MCP was not removed; configuration was not changed')
     for obj in (before, after):
         obj.get('mcp_servers', {}).pop(SERVER, None)
         if obj.get('mcp_servers') == {}:
@@ -204,7 +210,9 @@ class LocalInstallation:
                  '- [备注方法](docs/note-writing.md)\n'
                  '- [卡片方法](docs/card-maintenance.md)\n'
                  '- [基础技巧](knowledge/core/compilation.md)\n'
-                 '- [使用示例](examples/requests.md)\n')
+                  '- [使用示例](examples/requests.md)\n')
+        index += ('- [拍摄策划与复盘](docs/shoot-planning.md)\n'
+                  '- [本机图册交付](docs/gallery-delivery.md)\n')
         if enabled:
             index += '- [作者审美观点，仅作主体明确的参考](knowledge/optional-aesthetics/compilation.md)\n'
         result[f'{SKILL}/references/INDEX.md'] = index.encode('utf-8')
@@ -217,6 +225,8 @@ class LocalInstallation:
         with file_lock(safe_path(self.target, '.local/.maintenance.lock')):
             old, original = self.preflight(library=library)
             verify_runtime(runtime, self.target)
+            save(safe_path(self.target, BOOTSTRAP), {'schema_version': 1, 'target': str(self.target),
+                                                   'runtime': runtime})
             choice = aesthetics if aesthetics is not None else (old or {}).get('aesthetics', 'unanswered')
             enabled = choice == 'enable'
             version, incoming, packages = self.seeds(enabled)
@@ -447,15 +457,16 @@ def build_runtime(source, target, *, run, wheelhouse=None):
     if not python.exists():
         run([sys.executable, '-m', 'venv', str(directory / 'venv')], cwd=target)
     options = ['--no-index', '--find-links', str(Path(wheelhouse).resolve(strict=True))] if wheelhouse else []
-    run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check', *options,
+    pip = [str(python), '-I', '-m', 'pip', '--isolated', '--cache-dir', str(safe_path(target, '.local/install-build/cache'))]
+    run([*pip, 'install', '--disable-pip-version-check', *options,
          '-r', str(snapshot / 'requirements.lock')], cwd=directory)
-    run([str(python), '-m', 'pip', 'wheel', '--no-index', '--no-deps', '--no-build-isolation',
+    run([*pip, 'wheel', '--no-index', '--no-deps', '--no-build-isolation',
          '--wheel-dir', str(directory / 'wheels'), str(snapshot)], cwd=directory)
     wheels = list((directory / 'wheels').glob('paa_search-*.whl'))
     if len(wheels) != 1:
         raise ValueError('Expected one built runtime wheel')
-    run([str(python), '-m', 'pip', 'install', '--no-index', '--no-deps', '--force-reinstall', str(wheels[0])], cwd=directory)
-    run([str(python), '-m', 'pip', 'check'], cwd=directory)
+    run([*pip, 'install', '--no-index', '--no-deps', '--force-reinstall', str(wheels[0])], cwd=directory)
+    run([*pip, 'check'], cwd=directory)
     run([str(python), '-c', 'import paa; print(paa.__version__, paa.__file__)'], cwd=directory)
     manifest = {'python': str(python), 'source_sha256': identity,
                 'wheel_sha256': digest(wheels[0].read_bytes()), 'source_kind': 'content_snapshot',
@@ -467,12 +478,26 @@ def build_runtime(source, target, *, run, wheelhouse=None):
 def main():
     import argparse
     parser = argparse.ArgumentParser(description='Manage only an explicitly installed PAA project')
-    parser.add_argument('action', choices=['status', 'recover', 'uninstall', 'rollback'])
+    parser.add_argument('action', choices=['install', 'status', 'recover', 'uninstall', 'rollback'])
     parser.add_argument('--target', type=Path, required=True)
+    parser.add_argument('--source', type=Path)
+    parser.add_argument('--runtime-manifest', type=Path)
+    parser.add_argument('--aesthetics', choices=['enable', 'disable'])
+    parser.add_argument('--library', type=Path)
+    parser.add_argument('--allow-preview', action='store_true')
     args = parser.parse_args()
-    installation = LocalInstallation(args.target, args.target)
-    result = (installation.receipt() if args.action == 'status'
-              else getattr(installation, args.action)())
+    installation = LocalInstallation(args.source or args.target, args.target)
+    if args.action == 'install':
+        if args.source is None or args.runtime_manifest is None:
+            parser.error('install requires explicit source and runtime-manifest')
+        manifest = safe_path(installation.target, args.runtime_manifest.absolute().relative_to(installation.target))
+        result = installation.install(read(manifest), aesthetics=args.aesthetics,
+                                      library=args.library, allow_preview=args.allow_preview)
+    elif args.action == 'status':
+        from .runtime_check import installation_state
+        result = installation_state(args.target)
+    else:
+        result = getattr(installation, args.action)()
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

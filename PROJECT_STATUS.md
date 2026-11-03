@@ -1,4 +1,4 @@
-# v0.0.1 development preview
+# v0.0.2 development preview
 
 This is a project-scoped Windows + Codex preview, not a production release.
 Python 3.14 is the tested runtime. See README.md and docs/installation.md.

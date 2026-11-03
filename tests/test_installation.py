@@ -172,6 +172,31 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.settings()['aesthetics'], 'disable')
         self.assertFalse(self.installer.recover()['recovered'])
 
+    def test_03_first_install_has_bootstrap_before_receipt_and_recovers(self):
+        from paa.installation import BOOTSTRAP
+        from paa.runtime_check import installation_state
+        with patch('paa.installation.atomic_bytes', side_effect=OSError('interruption')):
+            with self.assertRaises(OSError):
+                self.install()
+        self.assertTrue(self.installer.pending.exists())
+        self.assertFalse((self.target / RECEIPT).exists())
+        self.assertEqual(read(self.target / BOOTSTRAP)['runtime'], self.runtime)
+        self.assertTrue(installation_state(self.target)['pending_recovery'])
+        self.installer.recover()
+        self.assertTrue(installation_state(self.target)['installed'])
+
+    def test_05_verify_uses_packaged_probe_and_accepts_unrequested_vectors(self):
+        from paa.verification import verify_local
+        from paa import __version__
+        self.install()
+        report = {'runtime_version': __version__, 'runtime_release': 'test',
+                  'status': {'vector_index': {'state': 'not_configured'}}}
+        with patch('paa.runtime_check.check', return_value=report) as check:
+            result = verify_local(Workspace(self.settings()))
+        check.assert_called_once()
+        self.assertEqual(result['installed_mcp'], report)
+        self.assertFalse(result['desktop_connection_verified'])
+
     def test_uninstall_is_repeatable_and_reinstall_keeps_user_data(self):
         self.install('enable')
         store = self.store()
@@ -297,9 +322,9 @@ class InstallTests(unittest.TestCase):
                                       'annotation': '【ai生成】synthetic fixture'})
         self.installer.install(self.runtime, aesthetics='disable', library=library)
         with ExitStack() as stack:
-            for module in ('paa.library', 'paa.automation', 'paa.courses', 'paa.maintenance', 'paa.note_batch'):
+            for module in ('paa.library', 'paa.automation', 'paa.courses', 'paa.note_batch'):
                 stack.enter_context(patch(module + '.LOCAL', self.target / '.local'))
-            for module in ('paa.library', 'paa.automation'):
+            for module in ('paa.library', 'paa.automation', 'paa.maintenance'):
                 stack.enter_context(patch(module + '.PROJECT', self.target))
             workspace = Workspace(self.settings())
             stack.enter_context(patch('paa.voyage.load_key', side_effect=AssertionError('credentials')))

@@ -44,7 +44,7 @@ async def check(target, image_id=None):
             await client.initialize()
             listing = await client.list_tools()
             names = {tool.name for tool in listing.tools}
-            assert names == {'library_status', 'search_images', 'get_image', 'search_cards', 'get_card', 'get_user_reference'}
+            assert names == {'library_status', 'search_images', 'get_image', 'search_cards', 'get_card', 'get_user_reference', 'export_gallery'}
             status = unpack(await client.call_tool('library_status', {}))
             assert Path(status['workspace']) == target
             expected = len(receipt['seeds'])

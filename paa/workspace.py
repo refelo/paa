@@ -39,8 +39,6 @@ class Workspace:
     def search_cards(self, query, limit=3, route='keyword', allow_online=None):
         if allow_online is None:
             allow_online = self.settings.get('query_online_default', False)
-        if allow_online and self.settings.get('allow_paid_api') is False:
-            raise CardError('本次配置不允许新增付费Provider调用。')
         if route not in ('keyword', 'hybrid'):
             raise CardError('卡片route应为keyword或hybrid。')
         store = self.cards()
@@ -56,8 +54,8 @@ class Workspace:
                 warnings.append(str(error))
             else:
                 try:
-                    encoder = VoyageEncoder(self.images.local / 'voyage', allow_online=allow_online,
-                                            budget_usd=self.settings.get('budget_usd', 0.1))
+                    from .policy import online_options
+                    encoder = VoyageEncoder(self.images.local / 'voyage', **online_options(self.settings, allow_online))
                     query_vector = encoder([query], 'query')[0]
                 except CardError as error:
                     warnings.append(str(error))
@@ -89,10 +87,8 @@ class Workspace:
                 'notice': '个人直接表达与跨图归纳按正文区分；AI备注不是新的人工喜好证据。'}
 
     def index_cards(self, allow_online=False, rebuild=False):
-        if allow_online and self.settings.get('allow_paid_api') is False:
-            raise CardError('本次配置不允许新增付费Provider调用。')
-        encoder = VoyageEncoder(self.images.local / 'voyage', allow_online=allow_online,
-                                budget_usd=self.settings.get('budget_usd', 0.1))
+        from .policy import online_options
+        encoder = VoyageEncoder(self.images.local / 'voyage', **online_options(self.settings, allow_online))
         def checked_encode(texts, role):
             encoder.preflight(texts, role)
             return encoder(texts, role)

@@ -81,9 +81,22 @@ class Distillation:
         return state
 
     def initialize(self):
-        """Import old progress/drafts once, without reading sources or merging cards."""
+        """Initialize an empty workspace, or explicitly import the supplied legacy base."""
         with self.store.lock():
             if (self.store.root / STATE).exists():
+                return self.status()
+            if self.base is None:
+                from .source_registry import INVENTORY, SCOPE
+                names = (INVENTORY, SCOPE, 'video-aliases.json')
+                if any((self.store.root / name).exists() for name in names):
+                    raise CardError('已有部分资料状态；请先恢复或显式迁移，不能覆盖为空。')
+                self.store.commit_files({
+                    INVENTORY: {'root': str(self.store.root), 'roots': [], 'sources': {}},
+                    SCOPE: {'excluded_collections': []},
+                    'video-aliases.json': {'schema_version': 1, 'source_to_video': {}},
+                    STATE: {'schema_version': 2, 'store_id': self.store.store_id,
+                            'progress': {}, 'shown': {}, 'drafts': {}, 'batches': {},
+                            'legacy_last_batch': None}})
                 return self.status()
             inventory = self.inventory()
             progress = {i: s["state"] for i, s in inventory["sources"].items()}
@@ -457,6 +470,7 @@ class Distillation:
                 touched.add(cid)
                 new = {**(old or {}), **op.get("patch", {})}
                 videos = set(old.get("video_ids", [])) if old else set()
+                references = {fingerprint(ref): ref for ref in (old or {}).get('source_refs', [])}
                 inputs = []
                 for did in op.get("draft_ids", []):
                     draft = state["drafts"][did]
@@ -479,7 +493,8 @@ class Distillation:
                         )
                     touched.add(aid)
                     inputs.append(other)
-                    videos.update(other["video_ids"])
+                    videos.update(other.get("video_ids", []))
+                    references.update({fingerprint(ref): ref for ref in other.get('source_refs', [])})
                     changed[aid] = {
                         **other,
                         "status": "inactive",
@@ -497,11 +512,13 @@ class Distillation:
                         )
                 new.update(
                     id=cid,
-                    schema_version=2,
+                    schema_version=3 if references else 2,
                     status="active",
                     video_ids=sorted(videos),
                     revision=old["revision"] if old else 1,
                 )
+                if references:
+                    new['source_refs'] = [references[key] for key in sorted(references)]
                 if not new.get("agent_notes") or new["agent_notes"][0] not in [
                     "领域：" + d for d in DOMAINS
                 ]:
@@ -546,7 +563,7 @@ class Distillation:
                 "changed_cards": list(changed),
                 "consumed_drafts": sorted(used),
                 "reserved": plan.get("reserve", []),
-                "mention_counts": {i: len(c["video_ids"]) for i, c in changed.items()},
+                "mention_counts": {i: len(c.get("video_ids", [])) for i, c in changed.items()},
             }
 
 

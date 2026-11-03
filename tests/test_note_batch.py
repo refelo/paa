@@ -37,6 +37,8 @@ class NoteBatchTests(unittest.TestCase):
     def api(self, endpoint, data=None):
         if endpoint == 'library/info':
             return {'library': {'path': str(self.root)}}
+        if endpoint == 'item/info':
+            return read(self.root / 'images' / (data['id'] + '.info') / 'metadata.json')
         self.assertEqual(endpoint, 'item/update')
         self.assertEqual(set(data), {'id', 'annotation'})
         self.updates.append(data['id'])

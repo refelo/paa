@@ -13,14 +13,21 @@ sys.path.insert(0, str(ROOT))
 from paa.installation import LocalInstallation, build_runtime  # noqa: E402
 
 
-def run(command, *, cwd, project):
+def run(command, *, cwd, project, capture_output=False):
     temporary = project / '.local/install-build/tmp'
     temporary.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONUTF8='1', PYTHONNOUSERSITE='1',
                TMP=str(temporary), TEMP=str(temporary), PIP_DISABLE_PIP_VERSION_CHECK='1',
                PIP_CACHE_DIR=str(project / '.local/install-build/cache'))
     env.pop('PYTHONPATH', None)
-    subprocess.run(command, cwd=cwd, env=env, check=True)
+    for name in ('PIP_TARGET', 'PIP_PREFIX', 'PIP_USER', 'PYTHONHOME'):
+        env.pop(name, None)
+    result = subprocess.run(command, cwd=cwd, env=env, check=False, capture_output=capture_output,
+                            text=True, encoding='utf-8')
+    if result.returncode and capture_output:
+        print(result.stderr[-3000:], file=sys.stderr)
+    result.check_returncode()
+    return result
 
 
 def main(argv=None):
@@ -41,8 +48,18 @@ def main(argv=None):
         def execute(command, *, cwd):
             run(command, cwd=cwd, project=target)
         runtime = build_runtime(ROOT, target, run=execute, wheelhouse=args.wheelhouse)
-        result = installer.install(runtime, aesthetics=args.aesthetics, library=args.library,
-                                   allow_preview=args.allow_preview)
+        # The bootstrap Python has only the stdlib; run dependency-using installation
+        # from the new, locked wheel environment, not from the host interpreter.
+        command = [runtime['python'], '-I', '-X', 'utf8', '-m', 'paa.installation', 'install',
+                   '--source', str(ROOT), '--target', str(target),
+                   '--runtime-manifest', str(Path(runtime['directory']) / 'runtime.json')]
+        if args.aesthetics:
+            command += ['--aesthetics', args.aesthetics]
+        if args.library:
+            command += ['--library', str(args.library)]
+        if args.allow_preview:
+            command += ['--allow-preview']
+        result = json.loads(run(command, cwd=target, project=target, capture_output=True).stdout)
     elif args.action in ('recover', 'uninstall', 'rollback'):
         result = getattr(installer, args.action)()
     else:

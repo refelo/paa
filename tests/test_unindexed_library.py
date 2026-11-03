@@ -65,12 +65,16 @@ class UnindexedLibraryTests(unittest.TestCase):
         def api(endpoint, payload=None):
             if endpoint == 'library/info':
                 return {'library': {'path': str(self.root)}}
+            if endpoint == 'item/info':
+                return json.loads(metadata.read_text(encoding='utf-8'))
             self.assertEqual(set(payload), {'id', 'annotation'})
             calls.append(payload)
             current = json.loads(metadata.read_text(encoding='utf-8'))
             current['annotation'] = payload['annotation']
             metadata.write_text(json.dumps(current, ensure_ascii=False), encoding='utf-8')
         workspace = SimpleNamespace(images=self.engine, settings=self.settings)
+        bound = apply_draft(workspace, draft)['bound_draft']
+        draft.write_text(json.dumps(bound), encoding='utf-8')
         result = apply_draft(workspace, draft, apply=True, api=api)
         self.assertTrue(result['applied'])
         self.assertEqual(result['annotation'], before['annotation'] + '\n\n【ai生成】\n人物与树林形成明暗层次。')

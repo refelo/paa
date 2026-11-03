@@ -71,6 +71,16 @@ def import_snapshot(root=Path('/srv/paa'), expected_sync=None, expected_fingerpr
     incoming = local / 'import'
     library = root / 'library.library'
     summary = json.loads((incoming / 'snapshot.json').read_text())
+    from .policy import imported_settings
+    existing = read(local / 'workspace.json') if (local / 'workspace.json').exists() else {}
+    settings = imported_settings(existing, library=library, runtime=local / 'runtime', cards=local / 'data/cards')
+    if summary.get('optional_aesthetics_ids') and settings['aesthetics'] != 'enable':
+        raise ValueError('Receiver has not enabled author aesthetics; refuse this snapshot before import.')
+    if summary.get('schema_version', 1) not in (1, 2):
+        raise ValueError('Unsupported sync snapshot schema.')
+    for field in ('user_reference', 'image_vectors'):
+        if field in summary and summary[field] not in ('present', 'absent'):
+            raise ValueError('Invalid optional sync attachment state.')
     if expected_sync is not None and (summary.get('sync_id'), summary.get('data_fingerprint')) != (expected_sync, expected_fingerprint):
         raise ValueError('Incoming snapshot belongs to another synchronization.')
     transaction = incoming / 'import-state.json'
@@ -83,13 +93,14 @@ def import_snapshot(root=Path('/srv/paa'), expected_sync=None, expected_fingerpr
     runtime.mkdir(parents=True, exist_ok=True)
     source = incoming / 'image-index.sqlite3'
     temporary = runtime / 'index.import.sqlite3'
-    eligible, skipped = catalog(library)
+    eligible, skipped = catalog(library, strict=True)
     valid_ids = set(eligible)
     reused = stale = 0
-    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as old:
-        meta = {k: json.loads(v) for k, v in old.execute('SELECT key,value FROM meta')}
-        if meta.get('model') != 'voyage-multimodal-3.5' or meta.get('dimension') != 1024:
-            raise ValueError('Imported index model is not the configured PAA model.')
+    if summary.get('image_vectors', 'present') == 'present':
+        with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as old:
+            meta = {k: json.loads(v) for k, v in old.execute('SELECT key,value FROM meta')}
+            if meta.get('model') != 'voyage-multimodal-3.5' or meta.get('dimension') != 1024:
+                raise ValueError('Imported index model is not the configured PAA model.')
         temporary.unlink(missing_ok=True)
         with closing(sqlite3.connect(temporary)) as new, new:
             new.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -113,7 +124,9 @@ def import_snapshot(root=Path('/srv/paa'), expected_sync=None, expected_fingerpr
                         skipped=skipped, cloud_reused=reused, cloud_stale=stale)
             new.executemany('INSERT INTO meta VALUES (?,?)',
                             [(key, json.dumps(value, ensure_ascii=False)) for key, value in meta.items()])
-    os.replace(temporary, runtime / 'index.sqlite3')
+        os.replace(temporary, runtime / 'index.sqlite3')
+    elif (runtime / 'index.sqlite3').exists():
+        os.replace(runtime / 'index.sqlite3', incoming / ('disabled-index-' + hashlib.sha256(key.encode()).hexdigest()[:20] + '.sqlite3'))
     cards = local / 'data/cards'
     # Retain incoming until completion so a retry cannot replay a consumed rename.
     staged = local / 'data/cards.sync-staging'
@@ -146,16 +159,18 @@ def import_snapshot(root=Path('/srv/paa'), expected_sync=None, expected_fingerpr
         elif not cards.exists():
             raise ValueError('Interrupted card publication requires the staged snapshot.')
         save(transaction, {'sync_id': key, 'phase': 'cards_published'})
-    settings = {'library': str(library), 'allow_preview_to_agent': True,
-                'index_dir': str(runtime), 'card_store': str(cards),
-                'embedding_model': 'voyage-multimodal-3.5', 'budget_usd': None,
-                'allow_paid_api': True, 'image_batch_size': 8, 'query_online_default': True}
-    (local / 'workspace.json').write_text(json.dumps(settings, ensure_ascii=False, indent=2) + '\n')
+    reference = local / 'data/user-reference.md'
+    if summary.get('user_reference') == 'absent' and reference.exists():
+        os.replace(reference, incoming / ('removed-reference-' + hashlib.sha256(key.encode()).hexdigest()[:20] + '.md'))
+    elif summary.get('schema_version') == 2 and summary.get('user_reference') == 'present':
+        from .installation import atomic_bytes
+        atomic_bytes(reference, (incoming / 'user-reference.md').read_bytes())
+    save(local / 'workspace.json', settings)
     summary.pop('image_ids', None)
     summary.pop('source_files_sha256', None)
     summary['removed_images'] = removed
     summary.update(reused_vectors=reused, stale_vectors=stale, missing_vectors=len(eligible)-reused)
-    (local / 'last-sync.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
+    save(local / 'last-sync.json', summary)
     save(transaction, {'sync_id': key, 'phase': 'done', 'completed': True})
     return summary
 

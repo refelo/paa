@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 
 from .cards import read, save
-from .library import LOCAL, PROJECT, catalog, item_source, source_key
+from .library import PROJECT, catalog, item_source, source_key
 from .locking import file_lock
 
 
@@ -22,8 +22,8 @@ def doctor(workspace):
     checks['pending_card_transaction'] = (store / '.pending.json').exists()
     checks['legacy_card_lock'] = (store / '.writer.lock').exists()
     checks['workspace'] = str(PROJECT)
-    active = LOCAL / 'app/active.json'
-    checks['installed'] = read(active) if active.exists() else None
+    from .runtime_check import installation_state
+    checks['installed'] = installation_state(PROJECT)
     checks['notice'] = '只读诊断，不调用API、不自动修复；索引覆盖不等于文件内容全部重新校验。'
     return checks
 

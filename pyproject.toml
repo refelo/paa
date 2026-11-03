@@ -1,6 +1,6 @@
 [project]
 name = "paa-search"
-version = "0.0.1"
+version = "0.0.2"
 description = "Global reference retrieval with workspace-local maintenance"
 requires-python = ">=3.14,<3.15"
 license = "MIT"
@@ -9,6 +9,7 @@ dependencies = [
   "mcp>=1.27,<2",
   "numpy>=2,<3",
   "Pillow>=12,<13",
+  "tomlkit==0.15.1",
 ]
 
 [project.optional-dependencies]

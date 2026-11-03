@@ -29,6 +29,8 @@ def migrate(task):
 
 def register(task, paths, *, collection=None, owner=None, apply=False):
     from .distillation import STATE, transcript_text
+    if apply and task.base is None and not (task.store.root / STATE).exists():
+        task.initialize()
     expanded = []
     for supplied in paths:
         path = Path(supplied).resolve(strict=True)
@@ -49,7 +51,7 @@ def register(task, paths, *, collection=None, owner=None, apply=False):
         aliases = read(task.store.root / 'video-aliases.json')
         by_hash = {s['sha256']: sid for sid, s in inventory['sources'].items()}
         by_path = {str(Path(o['path']).resolve()): sid for sid, s in inventory['sources'].items() for o in s['occurrences']}
-        additions, duplicates = [], 0
+        additions, duplicates, source_ids = [], 0, {}
         roots = set(inventory.get('roots', [inventory['root']]))
         for path in sorted(set(expanded)):
             resolved = path.resolve(strict=True)
@@ -72,6 +74,7 @@ def register(task, paths, *, collection=None, owner=None, apply=False):
             occurrence = {'path': str(resolved), 'collection': group, 'owner': source_owner}
             sid = by_hash.get(digest)
             if sid:
+                source_ids[str(resolved)] = sid
                 if occurrence not in inventory['sources'][sid]['occurrences']:
                     inventory['sources'][sid]['occurrences'].append(occurrence)
                 inventory['sources'][sid]['explicitly_registered'] = True
@@ -79,6 +82,7 @@ def register(task, paths, *, collection=None, owner=None, apply=False):
                 roots.add(str(resolved.parent))
                 continue
             sid = 'D' + digest[:24]
+            source_ids[str(resolved)] = sid
             if sid in inventory['sources']:
                 raise CardError('来源ID冲突。')
             prior = by_path.get(str(resolved))
@@ -114,7 +118,7 @@ def register(task, paths, *, collection=None, owner=None, apply=False):
         inventory['roots'] = sorted(roots)
         if apply:
             task.store.commit_files({INVENTORY: inventory, SCOPE: scope, STATE: state, 'video-aliases.json': aliases})
-        return {'applied': apply, 'new_sources': additions, 'duplicates': duplicates,
+        return {'applied': apply, 'new_sources': additions, 'duplicates': duplicates, 'source_ids': source_ids,
                 'notice': '登记不等于已读；使用show完整阅读后stage，合适时归并。'}
 
 

@@ -187,9 +187,12 @@ class CloudManager:
                     self._expect_generation(self.operation('sync-state')['imported'], state)
                     # Credentials remain under systemd; their contents never enter Python logs or SSH arguments.
                     unit = 'paa-refresh-' + run_id
+                    refresh_policy = self.operation('status')
+                    credential = ('-p LoadCredentialEncrypted=voyage:/etc/credstore.encrypted/paa-voyage.cred '
+                                  if refresh_policy.get('refresh_online_allowed') is True else '')
                     command = (f'sudo systemd-run --unit={unit} --collect --wait --pipe '
                         f'-p WorkingDirectory={REMOTE_WORKSPACE} '
-                        '-p LoadCredentialEncrypted=voyage:/etc/credstore.encrypted/paa-voyage.cred '
+                        f'{credential}'
                         f'-E PAA_WORKSPACE={REMOTE_WORKSPACE} -E PYTHONPATH={REMOTE_CODE} '
                         f'{REMOTE_PYTHON} {REMOTE_CODE}/scripts/cloud_refresh.py '
                         f'--sync-id {run_id} --fingerprint {state["summary"]["data_fingerprint"]}')
@@ -216,8 +219,10 @@ class CloudManager:
                     self._expect_generation(verified.get('last-sync.json', {}), state)
                     self._expect_generation(verified.get('cloud-refresh.json', {}), state)
                     current = verified['status']
-                    if current.get('eligible') != state['summary']['images'] or current.get('indexed') != current.get('eligible'):
-                        raise ValueError('云端图片范围或向量覆盖与同步快照不一致。')
+                    if current.get('eligible') != state['summary']['images']:
+                        raise ValueError('云端图片范围与同步快照不一致。')
+                    if verified['cloud-refresh.json'].get('vectors') == 'completed' and current.get('indexed') != current.get('eligible'):
+                        raise ValueError('本次请求的云端向量覆盖不完整。')
                     if current.get('active_cards') != state['summary']['active_cards']:
                         raise ValueError('云端活动卡片数与快照不一致。')
                     if verified.get('cards_snapshot') != state['summary']['card_snapshot']:

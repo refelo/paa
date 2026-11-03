@@ -1,6 +1,6 @@
 # Windows + Codex 项目安装
 
-v0.0.1 是开发预览，仅安装到你明确指定的项目。Windows x64 与 Python 3.14 是已选择的运行路线。真实发布验收范围见 Release notes。
+v0.0.2 是开发预览，仅安装到你明确指定的项目。Windows x64 与 Python 3.14 是已选择的运行路线。真实发布验收范围见 Release notes。
 
 ## 两种安装入口
 
@@ -35,7 +35,8 @@ Agent 安装：将 GitHub 地址和目标项目交给 Agent，要求读取此文
 - .local/app/releases/<摘要>/：独立虚拟环境、wheel 和构建快照。
 - .local/workspace.json、.local/data/cards/、.local/runtime/：本实例配置、卡库和索引。
 - .local/install/receipt.json：安装状态、选择、资源归属与当前/前一程序版本。
-- .local/install/install-v0.0.1.ps1：保留的管理入口，离线时可用于卸载/恢复。
+- .local/install/bootstrap.json 与 pending.json：候选运行时入口及未完成事务；首次安装还没有 receipt 时也可恢复。
+- .local/install/install-v0.0.2.ps1：保留的管理入口，离线时可用于卸载/恢复。
 - .agents/skills/paa-public/：Skill、方法、词表和按选择安装的资源。
 - .codex/config.toml 的 paa_public：仅项目级 MCP，使用独立解释器与明确工作区。
 
@@ -48,12 +49,16 @@ Agent 安装：将 GitHub 地址和目标项目交给 Agent，要求读取此文
 安装器在切换配置前检查候选解释器的依赖导入。旧程序和安装文件前后内容会保留。事务中断时运行入口拒绝部分状态，先确认旧进程结束，再续接：
 
 ```powershell
-& 'C:\Work\MyProject\.local\install\install-v0.0.1.ps1' -Project 'C:\Work\MyProject' -Action recover
-& 'C:\Work\MyProject\.local\install\install-v0.0.1.ps1' -Project 'C:\Work\MyProject' -Action rollback
-& 'C:\Work\MyProject\.local\install\install-v0.0.1.ps1' -Project 'C:\Work\MyProject' -Action uninstall
+& 'C:\Work\MyProject\.local\install\install-v0.0.2.ps1' -Project 'C:\Work\MyProject' -Action recover
+& 'C:\Work\MyProject\.local\install\install-v0.0.2.ps1' -Project 'C:\Work\MyProject' -Action rollback
+& 'C:\Work\MyProject\.local\install\install-v0.0.2.ps1' -Project 'C:\Work\MyProject' -Action uninstall
 ```
 
 rollback 只恢复前一可用程序/MCP 启动配置，保留当前卡库、审美选择和方法资源；没有前一版本会明确报错。它不是跨任意未来数据库格式的回退承诺。
+
+管理脚本在首次安装事务之前保留。`status` 会明确报告 pending；`recover` 优先校验 bootstrap，旧事务可从 pending 的拟写 receipt 取回运行时入口。已存在的用户后续改动仍会阻止恢复覆盖。运行时 `verify --target local` 使用 wheel 内的 MCP 检查模块和当前 receipt，不依赖源码 scripts 目录；合法的未请求向量状态不算安装故障。
+
+含 V1 引用与 V2 视频身份的归并结果使用 V3 卡格式，只有被明确归并的卡会更新。旧版本不支持 V3；已有 V3 卡时不要仅回退旧程序来继续写库。需要恢复数据时先核对历史卡与之后的用户改动，不能覆盖新内容。
 
 uninstall 撤销本项目中归属明确的 MCP 和使用 Skill；改写过的 Skill 被保留在恢复区。默认保留程序版本、管理入口、图库、卡库、凭据和索引供恢复或重装。不删除其他工具配置，不自动清理用户数据。若 MCP 已被另行修改，会拒绝覆盖。
 

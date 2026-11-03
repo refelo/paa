@@ -38,7 +38,7 @@ def snapshot(config, directory, image_scope=None):
     library = Path(settings['library']).resolve(strict=True)
     if library != Path(config['library']).resolve(strict=True):
         raise RuntimeError('The project switched libraries; cloud sync remains scoped to the approved library.')
-    ids, skipped = catalog(library)
+    ids, skipped = catalog(library, strict=True)
     if image_scope is not None:
         from .automation import check_frozen
         from .workspace import Workspace
@@ -74,14 +74,22 @@ def snapshot(config, directory, image_scope=None):
     for name, data in index.items():
         payloads[base + '.index/' + name] = data
     user_reference = source / '.local/data/user-reference.md'
-    payloads['workspace/.local/data/user-reference.md'] = user_reference.read_bytes()
+    if user_reference.is_file():
+        payloads['workspace/.local/import/user-reference.md'] = user_reference.read_bytes()
     exported_index = directory / 'image-index.sqlite3'
     index_source = Path(settings['index_dir']) / 'index.sqlite3'
-    with closing(sqlite3.connect(index_source.as_uri() + '?mode=ro', uri=True)) as src:
-        with closing(sqlite3.connect(exported_index)) as dst:
-            src.backup(dst)
-    files['workspace/.local/import/image-index.sqlite3'] = exported_index
-    summary = {'images': len(ids), 'image_ids': ids, 'image_bytes': total, 'skipped': skipped,
+    if index_source.exists():
+        with closing(sqlite3.connect(index_source.as_uri() + '?mode=ro', uri=True)) as src:
+            with closing(sqlite3.connect(exported_index)) as dst:
+                src.backup(dst)
+        files['workspace/.local/import/image-index.sqlite3'] = exported_index
+    receipt_path = source / '.local/install/receipt.json'
+    receipt = read(receipt_path) if receipt_path.exists() else {}
+    summary = {'schema_version': 2, 'images': len(ids), 'image_ids': ids, 'image_bytes': total, 'skipped': skipped,
+               'user_reference': 'present' if user_reference.is_file() else 'absent',
+               'image_vectors': 'present' if index_source.exists() else 'absent',
+               'optional_aesthetics_ids': sorted(i for i, r in receipt.get('seeds', {}).items()
+                                                 if r['package'] == 'optional-aesthetics' and i in cards),
                'cards': len(cards), 'card_ids': sorted(cards), 'active_cards': sum(c['status'] == 'active' for c in cards.values()),
                'card_snapshot': token, 'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
     from .automation import digest_file
@@ -89,16 +97,18 @@ def snapshot(config, directory, image_scope=None):
     for name, path in files.items():
         item = path.parent.name.removesuffix('.info')
         summary['source_files_sha256'][name] = image_scope['images'][item]['sha256'] if image_scope and name.startswith('library.library/') else digest_file(path)
-    with closing(sqlite3.connect(exported_index.as_uri() + '?mode=ro', uri=True)) as index:
-        vector_hash = hashlib.sha256()
-        for record, vector in index.execute('SELECT record,vector FROM images ORDER BY asset_id'):
-            record = json.loads(record)
-            vector_hash.update(json_bytes([record['item_id'], record['sha256']]))
-            vector_hash.update(vector)
+    vector_hash = hashlib.sha256()
+    if index_source.exists():
+        with closing(sqlite3.connect(exported_index.as_uri() + '?mode=ro', uri=True)) as index:
+            for record, vector in index.execute('SELECT record,vector FROM images ORDER BY asset_id'):
+                record = json.loads(record)
+                vector_hash.update(json_bytes([record['item_id'], record['sha256']]))
+                vector_hash.update(vector)
     summary['data_fingerprint'] = hashlib.sha256(json_bytes({
         'images': {i: r['sha256'] for i,r in image_scope['images'].items()} if image_scope else {i: hashlib.sha256(item_source(library,i)[0].read_bytes()).hexdigest() for i in ids},
         'payloads': {n: hashlib.sha256(b).hexdigest() for n,b in payloads.items()},
-        'vectors': vector_hash.hexdigest()})).hexdigest()
+        'vectors': vector_hash.hexdigest(), 'optional': {key: summary[key] for key in
+          ('user_reference', 'image_vectors', 'optional_aesthetics_ids')}})).hexdigest()
     payloads['workspace/.local/import/snapshot.json'] = json_bytes(summary)
     return files, payloads, summary
 

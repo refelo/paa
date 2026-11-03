@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Project,
     [ValidateSet('install','status','recover','uninstall','rollback')][string]$Action = 'install',
-    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = 'v0.0.1',
+    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Version = 'v0.0.2',
     [ValidateSet('enable','disable')][string]$Aesthetics,
     [string]$Library,
     [switch]$AllowPreview,
@@ -51,17 +51,56 @@ if ($Library) {
 New-Item -ItemType Directory -Path $projectPath -Force | Out-Null
 $receiptPath = Join-Path $projectPath '.local/install/receipt.json'
 $retainedInstaller = Join-Path $projectPath ".local/install/install-$Version.ps1"
+$pendingPath = Join-Path $projectPath '.local/install/pending.json'
+$bootstrapPath = Join-Path $projectPath '.local/install/bootstrap.json'
+
+function Assert-ProjectPath([string]$Candidate) {
+    $checkedPath = [IO.Path]::GetFullPath($Candidate)
+    if (-not $checkedPath.StartsWith($projectPath.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Managed path belongs to a different project.'
+    }
+    $part = $checkedPath
+    while ($part -and $part.StartsWith($projectPath, [StringComparison]::OrdinalIgnoreCase)) {
+        if ((Test-Path -LiteralPath $part) -and
+            ((Get-Item -Force -LiteralPath $part).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Managed paths cannot traverse links or junctions.'
+        }
+        $parentPart = [IO.Directory]::GetParent($part)
+        $part = if ($parentPart) { $parentPart.FullName } else { $null }
+    }
+}
+foreach ($managedPath in @($receiptPath,$pendingPath,$bootstrapPath,$retainedInstaller)) { Assert-ProjectPath $managedPath }
 
 if ($Action -ne 'install') {
-    if (-not (Test-Path -LiteralPath $receiptPath)) {
+    $hasPending = Test-Path -LiteralPath $pendingPath
+    if ($Action -eq 'status' -and $hasPending) {
+        [pscustomobject]@{installed=(Test-Path -LiteralPath $receiptPath); pending_recovery=$true; target=$projectPath} | ConvertTo-Json
+        return
+    }
+    $receipt = $null
+    if ($Action -eq 'recover' -and $hasPending) {
+        if (Test-Path -LiteralPath $bootstrapPath) {
+            $receipt = Get-Content -Raw -LiteralPath $bootstrapPath | ConvertFrom-Json
+        } else {
+            # Recover v0.0.1 first-install journals that predate the bootstrap file.
+            $pending = Get-Content -Raw -LiteralPath $pendingPath | ConvertFrom-Json
+            if ($pending.target -ne $projectPath -or $pending.schema_version -ne 1) { throw 'Foreign recovery journal.' }
+            $entry = @($pending.entries | Where-Object { $_.path -eq '.local/install/receipt.json' })
+            if ($entry.Count -eq 1 -and $entry[0].after) {
+                $receipt = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($entry[0].after)) | ConvertFrom-Json
+            }
+        }
+    } elseif (Test-Path -LiteralPath $receiptPath) {
+        $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
+    }
+    if (-not $receipt) {
         if ($Action -in @('status','uninstall')) { '{"installed":false}'; return }
-        throw 'No managed PAA installation exists in this project.'
+        throw 'No usable managed runtime; preserve the journal and recover from the matching package.'
     }
-    $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
+    if ($receipt.schema_version -ne 1 -or $receipt.target -ne $projectPath) { throw 'Foreign installation state.' }
     $runtimePython = [IO.Path]::GetFullPath($receipt.runtime.python)
-    if (-not $runtimePython.StartsWith($projectPath.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Runtime belongs to a different project.'
-    }
+    Assert-ProjectPath $runtimePython
+    if (-not (Test-Path -LiteralPath $runtimePython -PathType Leaf)) { throw 'Managed runtime is missing; preserve recovery data.' }
     & $runtimePython -I -X utf8 -m paa.installation $Action --target $projectPath
     if ($LASTEXITCODE -ne 0) { throw 'PAA management operation failed; data retained.' }
     return
@@ -98,6 +137,10 @@ foreach ($property in $manifest.files.PSObject.Properties) {
         throw "Package file checksum mismatch: $($property.Name)"
     }
 }
+# A recovery command must survive the first interrupted install.
+Assert-ProjectPath $retainedInstaller
+New-Item -ItemType Directory -Path (Split-Path -Parent $retainedInstaller) -Force | Out-Null
+if (-not (Test-Path -LiteralPath $retainedInstaller)) { Copy-Item -LiteralPath $PSCommandPath -Destination $retainedInstaller }
 
 $pythonPath = $null
 foreach ($candidate in $(if ($ManagedPython) { @() } else { @(Get-Command python,python3 -ErrorAction SilentlyContinue) })) {
@@ -114,6 +157,7 @@ if (-not $pythonPath) {
     if ($uvCommand) { $uvPath = $uvCommand.Source }
     else {
         $toolRoot = Join-Path $projectPath '.local/install/tools/uv-0.12.1'
+        Assert-ProjectPath $toolRoot
         New-Item -ItemType Directory -Path $toolRoot -Force | Out-Null
         $uvZip = Join-Path $toolRoot 'uv.zip'
         Invoke-WebRequest 'https://github.com/astral-sh/uv/releases/download/0.12.1/uv-x86_64-pc-windows-msvc.zip' -OutFile $uvZip
@@ -128,6 +172,8 @@ if (-not $pythonPath) {
     $priorPythonDir = $env:UV_PYTHON_INSTALL_DIR
     $priorCacheDir = $env:UV_CACHE_DIR
     try {
+        Assert-ProjectPath (Join-Path $projectPath '.local/install/python')
+        Assert-ProjectPath (Join-Path $projectPath '.local/install/uv-cache')
         $env:UV_PYTHON_INSTALL_DIR = Join-Path $projectPath '.local/install/python'
         $env:UV_CACHE_DIR = Join-Path $projectPath '.local/install/uv-cache'
         & $uvPath python install 3.14 --no-config --no-bin --no-registry
@@ -138,7 +184,7 @@ if (-not $pythonPath) {
     finally { $env:UV_PYTHON_INSTALL_DIR = $priorPythonDir; $env:UV_CACHE_DIR = $priorCacheDir }
 }
 if (-not $Aesthetics -and -not $NonInteractive -and -not (Test-Path -LiteralPath $receiptPath)) {
-    $answer = Read-Host 'Enable optional author aesthetics? y=yes, n=no, Enter=unanswered (v0.0.1 bundles no third-party preferences)'
+    $answer = Read-Host 'Enable optional author aesthetics? y=yes, n=no, Enter=unanswered (this release bundles no third-party preferences)'
     if ($answer -match '^(y|yes)$') { $Aesthetics = 'enable' }
     elseif ($answer -match '^(n|no)$') { $Aesthetics = 'disable' }
     elseif ($answer) { throw 'Unrecognized choice; no preference was recorded.' }
