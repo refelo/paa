@@ -61,6 +61,33 @@ class PublicDeliveryTests(unittest.TestCase):
                               [{'title': '逆光', 'note': '看 #1', 'items': [{'asset_id': 'I00', 'caption': '<script>bad</script>'}]}],
                               **extra)
 
+    def test_documented_queries_follow_second_image_into_gallery(self):
+        import re
+
+        guide = (Path(__file__).resolve().parents[1] / 'docs/extensions.md').read_text(encoding='utf-8')
+        examples = [json.loads(body) for body in re.findall(r'```json\n(.*?)\n```', guide, re.S)]
+        search = next(item for item in examples if 'queries' in item)
+        follow = next(item for item in examples if 'asset_id' in item)
+        self.assertIs(search['allow_online'], False)
+        for i, note in enumerate(['窗边 人物', '窗前 人物', '隔着门缝', '窗边 人物 插画']):
+            path = self.library / 'images' / f'I{i:02d}.info' / 'metadata.json'
+            save(path, {**json.loads(path.read_text(encoding='utf-8')), 'annotation': note})
+
+        content, data = self.call('search_images', **search)
+        self.assertTrue(any(item.type == 'image' for item in content))
+        self.assertCountEqual([r['context_summary']['note'] for r in data['results']],
+                              ['窗边 人物', '窗前 人物', '隔着门缝'])
+        second = next(r for r in data['results'] if r['number'] == 2)
+        follow['asset_id'] = second['asset_id']
+        content, full = self.call('get_image', **follow)
+        self.assertTrue(any(item.type == 'image' for item in content))
+        self.assertEqual(full['asset_id'], second['asset_id'])
+        self.assertIn(full['context']['annotation'], ('窗边 人物', '窗前 人物'))
+        _, exported = self.call('export_gallery', output_dir=str(self.target), title='接续第 2 张',
+                                sections=[{'title': '现场', 'items': [follow]}])
+        self.assertEqual(exported['items'][0]['asset_id'], second['asset_id'])
+        self.assertIn('data:image/jpeg;base64,', Path(exported['html']).read_text(encoding='utf-8'))
+
     def test_coverage_precedes_repeated_single_condition_and_reports_missing(self):
         result = self.images.search('海边 逆光', route='metadata')
         self.assertEqual(result['results'][0]['eagle_id'], 'I00')

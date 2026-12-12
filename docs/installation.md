@@ -2,13 +2,30 @@
 
 v0.0.2 是开发预览，仅安装到你明确指定的项目。Windows x64 与 Python 3.14 是已选择的运行路线。真实发布验收范围见 Release notes。
 
+只想带着自己的照片试方法，先看[独立 Skill 与其他客户端](extensions.md)。需要程序检索现有图库，再继续下面的安装。当前仓库文稿可以独立阅读，固定版本安装器下载的是已发布快照。
+
 ## 两种安装入口
 
-命令安装：使用仓库 README 中的固定版本 PowerShell 命令。脚本校验发布 ZIP 的 SHA256 和包内文件清单，再调用同一个 Python 安装后端。已有兼容 Python 优先复用；否则用已有或项目私有的 uv 下载 Python 3.14，不改全局 PATH 或 Windows Python 注册表。
+**装当前仓库的 Skill、MCP 和示例**：在目标项目之外解压[公共仓库快照](https://github.com/refelo/paa/archive/refs/heads/main.zip)，确认根目录有 `RELEASE_MANIFEST.json` 和 `install.ps1`。用快照自己的安装器并传入 `-PackagePath`。示例在目标项目的 PowerShell 中运行，将第一行替换为解压目录：
 
-Agent 安装：将 GitHub 地址和目标项目交给 Agent，要求读取此文与安装 Skill。Agent 应调用 install.ps1，不另写安装程序。目标项目内已有同名 MCP/Skill 或未知配置时停止覆盖，并说明冲突。
+```powershell
+$src = 'C:\Downloads\paa-main'
+& "$src\install.ps1" -Project $PWD.Path -PackagePath $src
+```
 
-安装前必须询问：是否启用附带的作者/个人审美观点？这些观点不是统一标准，也不代表你的偏好。本版只附两张原创基础示例，没有第三方观点卡；仍保留选择机制。未答复记录 unanswered，不启用可选材料，升级保持已保存选择。
+**只装已发布的 v0.0.2**：在目标项目的 PowerShell 中运行以下命令。省略 `-PackagePath` 时会下载旧版固定 ZIP，里面没有后来新增的 Skill 和指南。
+
+```powershell
+$installer = Join-Path $env:TEMP "paa-$([guid]::NewGuid()).ps1"
+Invoke-WebRequest 'https://github.com/refelo/paa/releases/download/v0.0.2/install.ps1' -OutFile $installer
+& $installer -Project $PWD.Path
+```
+
+脚本校验发布 ZIP 的 SHA256（下载时）和包内文件清单，再调用同一个 Python 安装后端。已有兼容 Python 优先复用；否则用已有或项目私有的 uv 下载 Python 3.14，不改全局 PATH 或 Windows Python 注册表。
+
+Agent 安装时沿用同一入口。目标项目内已有同名 MCP/Skill 或未知配置时停止覆盖，并说明冲突。安装器放入的是配套检索 Skill `paa-public`，独立方法 `paa-studio` 仅在单独需要时复制。
+
+首次安装时询问：是否启用可选的作者/个人审美观点？这些观点不是统一标准，也不代表你的偏好。本版只附两张原创基础示例，没有第三方观点卡；仍保留选择机制。未答复记录 unanswered，不启用可选材料，升级保持已保存选择。
 
 目标项目不得放在任何 Eagle .library 内；无效图库和越界目标会在创建运行文件前被拒绝。依赖构建的临时文件与缓存也归目标项目所有，不写入发布源码目录。
 
